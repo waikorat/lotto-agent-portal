@@ -124,6 +124,8 @@ BASE = """<!DOCTYPE html>
       <a href="/risk-control" class="text-danger">🛡️ ควบคุมความเสี่ยง</a>
       <a href="/credits" class="text-success">💳 เครดิต</a>
       <a href="/accounts" class="text-success">📒 บัญชี/รับชำระ</a>
+      <a href="/dealer" class="text-success">🎯 เจ้ามือรายย่อย</a>
+      <a href="/mail-settings" class="text-success">✉️ ตั้งค่าอีเมล</a>
       {% if user.role in ['Admin','Master Agent','Agent'] %}<a href="/integrations" class="text-info">🔗 เชื่อมต่อแชท</a>{% endif %}
       {% if user.role == 'Admin' %}
       <a href="/campaigns" class="text-warning">📌 จัดการงวด</a>
@@ -328,6 +330,27 @@ PORTAL = """{% extends "base.html" %}
     <form method="POST" action="/portal-quick-add" class="p-3 bg-white rounded shadow-sm border mb-3">
       <input type="hidden" name="campaign_id" value="{{ camp.id }}">
       <input type="hidden" name="customer_id" value="{{ customer_id }}">
+
+<div class="mb-2 p-2 border rounded bg-light small" id="impBox">
+  <b>📥 นำเข้าจากไฟล์:</b>
+  <input type="file" id="impFile" accept=".xlsx,.xlsm,.pdf,.txt,.csv,.png,.jpg,.jpeg" class="form-control form-control-sm d-inline-block" style="max-width:260px">
+  <button type="button" class="btn btn-sm btn-outline-primary" onclick="impGo()">อ่านไฟล์ → ใส่ช่องคีย์ด่วน</button>
+  <span id="impMsg" class="ms-1"></span>
+</div>
+<script>
+async function impGo(){
+  const f=document.getElementById('impFile').files[0], m=document.getElementById('impMsg');
+  if(!f){m.textContent='เลือกไฟล์ก่อน';return;}
+  m.textContent='กำลังอ่าน...';
+  const fd=new FormData(); fd.append('file',f);
+  try{
+    const r=await fetch('/import-extract',{method:'POST',body:fd,credentials:'same-origin'}); const j=await r.json();
+    const t=document.getElementById('quickText'); if(j.text){t.value=(t.value?t.value.trim()+'\n':'')+j.text; t.dispatchEvent(new Event('input'));}
+    m.textContent=(j.text?('อ่านได้ '+j.text.split('\n').length+' บรรทัด — ตรวจแล้วกดบันทึก. '):'')+(j.notes||[]).join(' | ');
+  }catch(e){m.textContent='อ่านไฟล์ไม่สำเร็จ';}
+}
+</script>
+
       <label class="form-label small fw-bold mb-1">⚡ คีย์ด่วน / วางโพย <span class="text-muted fw-normal">— เลข=บน*ล่าง คั่นด้วย , หรือขึ้นบรรทัดใหม่ · เลขยอดเท่ากัน: 14,41=10*10 · ไม่ซื้อฝั่งใดใส่ 0 เช่น 456=0*50</span></label>
       <textarea id="quickText" name="quick_text" class="form-control" rows="3" style="resize:vertical;overflow:hidden;min-height:78px;font-family:monospace"
         placeholder="14=10*10,41=10*10,45=10*20,123=100*50&#10;หรือ&#10;14,41=10*10&#10;123=100*50&#10;456=0*50" oninput="autoGrow(this)" required></textarea>
@@ -907,6 +930,96 @@ async def backup_import(request: Request):
     return redir("/backup", **({"msg": text} if ok else {"error": text}))
 
 
+# ============================================================ เจ้ามือรายย่อย (/dealer)
+
+_DEALER_URLS = {"plan": "/dealer/plan", "forward": "/dealer/forward", "enable": "/dealer/enable", "summary": "/dealer/summary", "send": "/dealer/send", "block": "/dealer/block"}
+
+
+@app.get("/dealer", response_class=HTMLResponse)
+def dealer_page(request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        content = common.render_dealer(c, me, "/dealer", {}, "", dict(request.query_params), _DEALER_URLS)
+    return render(request, "admin_page.html", user=me, content=content, draw_date="")
+
+
+@app.get("/dealer/summary", response_class=HTMLResponse)
+def dealer_summary(request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        return HTMLResponse(common.render_dealer_summary(c, me, dict(request.query_params)))
+
+
+async def _dealer_post(request: Request, fn):
+    form = await request.form()
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        if not _csrf_ok(request):
+            return redir("/dealer", error="คำขอถูกปฏิเสธ (cross-site)")
+        ok, text = fn(c, me, form)
+    extra = {"c": str(form.get("c"))} if form.get("c") else {}
+    return redir("/dealer", **extra, **({"msg": text} if ok else {"error": text}))
+
+
+@app.post("/dealer/plan")
+async def dealer_plan(request: Request):
+    return await _dealer_post(request, common.dealer_plan_apply)
+
+
+@app.post("/dealer/forward")
+async def dealer_forward_route(request: Request):
+    return await _dealer_post(request, common.dealer_forward)
+
+
+@app.post("/dealer/enable")
+async def dealer_enable_route(request: Request):
+    return await _dealer_post(request, common.dealer_enable)
+
+
+@app.post("/dealer/block")
+async def dealer_block_route(request: Request):
+    return await _dealer_post(request, common.dealer_block_apply)
+
+
+@app.post("/dealer/send")
+async def dealer_send_route(request: Request):
+    return await _dealer_post(request, common.dealer_send)
+
+
+@app.get("/mail-settings", response_class=HTMLResponse)
+def mail_settings_page(request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        content = common.render_mail_settings(c, me, "/mail-settings/save", {})
+    return render(request, "admin_page.html", user=me, content=content, draw_date="")
+
+
+@app.post("/mail-settings/save")
+async def mail_settings_save(request: Request):
+    form = await request.form()
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        if not _csrf_ok(request):
+            return redir("/mail-settings", error="คำขอถูกปฏิเสธ (cross-site)")
+        ok, text = common.mail_settings_apply(c, me, form)
+    return redir("/mail-settings", **({"msg": text} if ok else {"error": text}))
+
+
 # ============================================================ บัญชี / รับชำระ (/accounts)
 
 @app.get("/accounts", response_class=HTMLResponse)
@@ -1135,7 +1248,7 @@ def _draft_ctx(c, request, campaign_id, customer_id):
     if not rates:
         return None, back(error="ไม่พบเรตของผู้ซื้อรายนี้")
     t_type, t_id = common.parse_target(customer_id)
-    blocked = common.get_blocked_map(c, camp["lotto_name"], camp["draw_date"])
+    blocked = common.get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"])
     return dict(me=me, camp=camp, rates=rates, t_type=t_type, t_id=t_id, blocked=blocked, back=back), None
 
 
@@ -1177,6 +1290,21 @@ def portal_add_draft(request: Request, campaign_id: int = Form(...), customer_id
         warn = ["เลขไม่ถูกต้อง (ต้องเป็นตัวเลข 1-3 หลัก): " + ", ".join(bad_nums[:30])] if bad_nums else []
         entries = [(n, top_amt, bot_amt) for n in raw if n not in bad_nums]
         return _save_entries(c, ctx, entries, warn)
+
+
+@app.post("/import-extract")
+async def import_extract_route(request: Request):
+    with db() as conn:
+        me = get_me(conn.cursor(), request)
+    if not me:
+        return JSONResponse({"text": "", "notes": ["กรุณาเข้าสู่ระบบใหม่"]}, status_code=401)
+    if not _csrf_ok(request):
+        return JSONResponse({"text": "", "notes": ["คำขอถูกปฏิเสธ"]}, status_code=403)
+    form = await request.form()
+    f = form.get("file")
+    data = await f.read() if f is not None and hasattr(f, "read") else b""
+    text, notes = common.import_extract(getattr(f, "filename", "") or "", data[: common.IMPORT_MAX_BYTES + 1])
+    return JSONResponse({"text": text, "notes": notes})
 
 
 @app.post("/portal-quick-add")
@@ -1255,10 +1383,13 @@ def portal_confirm_bill(request: Request, campaign_id: int = Form(...), customer
             return back(error="ไม่มีรายการในโพยร่าง")
 
         # ตรวจเลขอั้นซ้ำอีกครั้ง เผื่อแอดมินเพิ่งเพิ่มเลขอั้นหลังจากคีย์ร่างไว้
-        blocked = common.get_blocked_map(c, camp["lotto_name"], camp["draw_date"])
+        blocked = common.get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"])
         now_closed = sorted({d[1] for d in drafts if blocked.get(d[1]) == "ปิดรับ"})
         if now_closed:
             return back(error="มีเลขที่เพิ่งถูกปิดรับ กรุณาลบออกก่อนออกบิล: " + ", ".join(now_closed))
+        over_cap = common.dealer_cap_check(c, me["username"], camp["lotto_name"], camp["draw_date"], drafts)
+        if over_cap:
+            return back(error="เกินเพดานรับรายเลข กรุณาลดยอดหรือลบเลข: " + " | ".join(over_cap)[:300])
 
         cust_name = common.get_target_name(c, t_type, t_id)
         if cust_name is None:
@@ -2141,6 +2272,23 @@ def campaigns_page(request: Request, edit_id: int = None):
     return _admin_render(request, me, ADM_CAMPAIGN_TEMPLATE, missing_close_time_campaigns=missing, edit_campaign=edit_campaign,
                          cards_html=cards_html, now_local=common.get_thai_time().strftime("%Y-%m-%dT%H:%M"))
 
+
+
+from starlette.exceptions import HTTPException as _StarletteHTTPException
+
+
+@app.exception_handler(_StarletteHTTPException)
+async def _http_exc_logger(request: Request, exc):
+    """บันทึก 404/405 ลง log (วิธี เส้นทาง หน้าที่ส่งมา) เพื่อไล่หาต้นเหตุ 405 และแสดงหน้าแจ้งที่อ่านง่าย"""
+    if exc.status_code in (404, 405):
+        print(f"WARN HTTP {exc.status_code}: {request.method} {request.url.path} referer={request.headers.get('referer')!r} "
+              f"host={request.headers.get('host')!r} proto={request.headers.get('x-forwarded-proto')!r} build={common.BUILD}")
+    if exc.status_code == 405:
+        return HTMLResponse("<meta charset='utf-8'><div style='font-family:sans-serif;max-width:560px;margin:60px auto;text-align:center'>"
+                            "<h3>⚠️ ส่งคำขอไม่สำเร็จ (405)</h3><p>เบราว์เซอร์ส่งคำขอผิดวิธี กรุณากลับไปหน้าเดิมแล้วกดปุ่มอีกครั้ง "
+                            "หากยังเป็นอีก แจ้งผู้ดูแลพร้อมเวลา — ระบบบันทึกรายละเอียดไว้ใน log แล้ว</p><a href='/campaigns'>กลับหน้าเลือกงวด</a></div>", status_code=405)
+    from fastapi.exception_handlers import http_exception_handler
+    return await http_exception_handler(request, exc)
 
 @app.get("/create-campaign")
 @app.get("/update-campaign")
