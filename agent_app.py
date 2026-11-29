@@ -932,7 +932,7 @@ async def backup_import(request: Request):
 
 # ============================================================ เจ้ามือรายย่อย (/dealer)
 
-_DEALER_URLS = {"plan": "/dealer/plan", "forward": "/dealer/forward", "enable": "/dealer/enable", "summary": "/dealer/summary", "send": "/dealer/send", "block": "/dealer/block"}
+_DEALER_URLS = {"plan": "/dealer/plan", "forward": "/dealer/forward", "enable": "/dealer/enable", "summary": "/dealer/summary", "send": "/dealer/send", "block": "/dealer/block", "keyin": "/dealer/keyin", "import": "/import-extract"}
 
 
 @app.get("/dealer", response_class=HTMLResponse)
@@ -983,6 +983,11 @@ async def dealer_forward_route(request: Request):
 @app.post("/dealer/enable")
 async def dealer_enable_route(request: Request):
     return await _dealer_post(request, common.dealer_enable)
+
+
+@app.post("/dealer/keyin")
+async def dealer_keyin_route(request: Request):
+    return await _dealer_post(request, common.dealer_keyin)
 
 
 @app.post("/dealer/block")
