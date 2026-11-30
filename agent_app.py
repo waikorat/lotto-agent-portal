@@ -253,6 +253,7 @@ PORTAL = """{% extends "base.html" %}
         {% for t in targets %}<option value="{{ t.key }}" {% if t.key == customer_id %}selected{% endif %}>{{ t.label }}</option>{% endfor %}
       </select>
     </form>
+    {{ book_banner|safe }}
     <div class="small fw-bold text-info mb-1">อัตราจ่าย: {{ camp.lotto_name }}</div>
     <div class="text-warning mb-1" style="font-size:.75rem">({{ current_name }})
       {% if rate_source == 'default' %}<span class="badge bg-secondary">เรตพื้นฐาน</span>{% endif %}</div>
@@ -1223,12 +1224,13 @@ def portal_page(request: Request, campaign_id: int, customer_id: str = None):
                    "qs": urlencode({"bill_no": r[0], "campaign_id": camp["id"], "customer_id": customer_id})}
                   for r in c.fetchall()]
 
+        book_banner = common.book_banner(c, me, t_type, t_id, "/dealer")
     return render(request, "portal.html", user=me, camp=camp, targets=targets, customer_id=customer_id,
                   current_name=current["label"], rates=rates, rate_source=source, eff=eff,
                   is_open=is_open, closed_reason=reason, seconds_left=common.seconds_until(camp["close_time"]),
                   drafts=drafts, totals=totals, block_closed=b_closed, block_3d=b_3d, block_2d=b_2d,
                   recent_bills=recent, draft_rows=draft_rows, dtot=dtot, credit=credit,
-                  preview_bill_no=preview_bill_no, preview_ts=preview_ts)
+                  preview_bill_no=preview_bill_no, preview_ts=preview_ts, book_banner=book_banner)
 
 
 def _portal_back(campaign_id, customer_id, **kw):
