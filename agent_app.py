@@ -1035,14 +1035,26 @@ def accounts_page(request: Request, cp: str = None):
         me = get_me(c, request)
         if not me:
             return to_login()
-        content = common.render_accounts(c, me, "/accounts", "/accounts/action", {}, cp=cp, qs="")
+        content = common.render_accounts(c, me, "/accounts", "/accounts/action", {}, cp=cp, qs="", flt=dict(request.query_params))
     return render(request, "admin_page.html", user=me, content=content, draw_date="")
+
+
+@app.get("/accounts/export")
+def accounts_export(request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        data = common.account_export_csv(c, me)
+    fn = "accounts_" + common.get_thai_time().strftime("%Y%m%d_%H%M") + ".csv"
+    return Response(content=data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
 @app.post("/accounts/action")
 async def accounts_action(request: Request):
     form = await request.form()
-    cp = str(form.get("cp") or form.get("target") or "")
+    cp = str(form.get("cp") or "")
     with db() as conn:
         c = conn.cursor()
         me = get_me(c, request)
@@ -1050,11 +1062,14 @@ async def accounts_action(request: Request):
             return to_login()
         if not _csrf_ok(request):
             return redir("/accounts", error="คำขอถูกปฏิเสธ (cross-site)")
-        if form.get("op") == "void":
+        op = form.get("op")
+        if op == "void":
             try:
-                ok, text = common.account_void(c, me, int(form.get("pay_id")))
+                ok, text = common.account_void(c, me, int(form.get("pay_id")), str(form.get("reason", "")))
             except (TypeError, ValueError):
                 ok, text = False, "ข้อมูลไม่ถูกต้อง"
+        elif op in ("clear", "clear_draw", "bulk"):
+            ok, text = common.account_clear(c, me, form)
         else:
             ok, text = common.account_pay(c, me, form)
     extra = {"cp": cp} if cp else {}
