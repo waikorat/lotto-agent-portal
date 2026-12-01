@@ -279,6 +279,7 @@ PORTAL = """{% extends "base.html" %}
     <a href="/live-sales" class="menu-item text-info">📈 ยอดขายสด (เรียลไทม์)</a>
     <a href="/risk-control" class="menu-item text-danger">🛡️ ควบคุมความเสี่ยง</a>
     <a href="/cancel-bills?campaign_id={{ camp.id }}" class="menu-item text-danger">🗑️ ยกเลิกบิล</a>
+    <a href="/action-log" class="menu-item text-secondary">📋 รายงานการกระทำ</a>
   </div>
 
   <div class="content-center">
@@ -833,9 +834,37 @@ def cancel_bills_page(request: Request, campaign_id: int):
         camp = common.get_campaign(c, campaign_id)
         if not camp:
             return redir("/select-market", error="ไม่พบงวดหวยนี้")
-        content = common.render_cancel_bills(c, me, camp, "/cancel-bill", {"campaign_id": campaign_id})
+        content = common.render_cancel_bills(c, me, camp, "/cancel-bill", {"campaign_id": campaign_id}, log_url="/action-log")
     back = f'<div class="mb-2"><a class="btn btn-primary btn-sm fw-bold" href="/portal?campaign_id={campaign_id}">⬅️ กลับหน้าบันทึกโพย</a></div>'
     return render(request, "admin_page.html", user=me, content=back + content, draw_date="")
+
+
+def _log_flt(request):
+    p = request.query_params
+    return {"d1": p.get("d1", ""), "d2": p.get("d2", ""), "user": p.get("user_f", ""), "action": p.get("action", ""), "q": p.get("q", "")}
+
+
+@app.get("/action-log", response_class=HTMLResponse)
+def action_log_page(request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        content = common.render_action_log(c, me, "/action-log", {}, _log_flt(request), "/action-log/export", "/select-market")
+    return render(request, "admin_page.html", user=me, content=content, draw_date="")
+
+
+@app.get("/action-log/export")
+def action_log_export(request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        data = common.action_log_csv(c, me, _log_flt(request))
+    fn = "action_log_" + common.get_thai_time().strftime("%Y%m%d_%H%M") + ".csv"
+    return Response(content=data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
 @app.post("/cancel-bill")
@@ -1430,6 +1459,7 @@ def portal_confirm_bill(request: Request, campaign_id: int = Form(...), customer
             [(camp["draw_date"], ts, me["username"], t_id, cust_name, t_type, bill_no, d[1], d[2], d[3],
               blocked.get(d[1], "ปกติ"), d[5], d[6], d[4], camp["lotto_name"]) for d in drafts])
         c.execute("DELETE FROM TempDraft WHERE id = ANY(%s)", ([d[0] for d in drafts],))
+        common.log_action(c, me, "bill_create", bill_no, f"{cust_name} · {camp['lotto_name']} งวด {camp['draw_date']} · {len(drafts)} รายการ", sum(float(d[6] or 0) for d in drafts))
     note = "บันทึกบิลเรียบร้อย"
     try:                                           # ส่งบิลใบแรกให้ลูกค้า (หลังบันทึกสำเร็จ; ส่งไม่ได้ไม่กระทบบิล)
         with db() as conn2:
