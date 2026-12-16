@@ -621,8 +621,28 @@ def get_blocked_map(c, lotto_name, draw_date):
     return out
 
 
-def get_blocked_map_for(c, seller, lotto_name, draw_date):
+class _NoBlockMap(dict):
+    """ผู้ซื้อที่ตั้งเป็น 'ไม่ใช้เลขอั้น': ไม่มีเลขปิดรับ/จ่ายครึ่ง และแถวที่บันทึกจะมีสถานะ 'ไม่อั้น' (ตอนคำนวณเงินรางวัลจะไม่ถูกหารครึ่ง)"""
+    def get(self, key, default=None):
+        return NOBLOCK_STATUS
+
+
+NOBLOCK_STATUS = "ไม่อั้น"
+
+
+def is_noblock(c, kind, tid):
+    try:
+        c.execute(f"SELECT COALESCE(no_block, FALSE) FROM {_acct_table(kind)} WHERE id=%s", (int(tid),))
+        r = c.fetchone()
+        return bool(r and r[0])
+    except (TypeError, ValueError):
+        return False
+
+
+def get_blocked_map_for(c, seller, lotto_name, draw_date, t_type=None, t_id=None):
     """เลขอั้นของระบบ + เลขอั้นเฉพาะของเจ้ามือรายย่อย (ถ้าผู้ขายคือเจ้ามือ)  'ปิดรับ' ชนะ 'จ่ายครึ่ง'"""
+    if t_type and t_id is not None and is_noblock(c, t_type, t_id):
+        return _NoBlockMap()
     out = get_blocked_map(c, lotto_name, draw_date)
     if seller:
         c.execute("SELECT num, status FROM DealerBlocked WHERE dealer=%s AND lotto_name=%s AND draw_date=%s", (seller, lotto_name, draw_date))
@@ -737,7 +757,7 @@ def generate_bill_no(c, lotto_name, draw_date, t_type, t_id):
 
 # ============================================================ ยอดขายเรียลไทม์ (แอดมิน) + เจาะลึกตามสายงาน
 
-BUILD = "2026-12-01.3"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
+BUILD = "2026-12-16.1"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
 
 _SALES_COLS = "COALESCE(SUM(amount),0), COALESCE(SUM(discount),0), COALESCE(SUM(net),0), COUNT(DISTINCT bill_no), COUNT(*)"
 
@@ -1006,6 +1026,8 @@ MIGRATIONS = [
     "amount NUMERIC DEFAULT 0, status TEXT, discount NUMERIC DEFAULT 0, net NUMERIC DEFAULT 0, payout_rate NUMERIC DEFAULT 0, "
     "lotto_name TEXT, cancelled_by TEXT, cancelled_at TEXT, reason TEXT)",
     "ALTER TABLE Users ADD COLUMN IF NOT EXISTS credit_enabled BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE Users ADD COLUMN IF NOT EXISTS no_block BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE Customers ADD COLUMN IF NOT EXISTS no_block BOOLEAN DEFAULT FALSE",
     "ALTER TABLE Customers ADD COLUMN IF NOT EXISTS credit_enabled BOOLEAN DEFAULT FALSE",
     "ALTER TABLE Customers ADD COLUMN IF NOT EXISTS link_code TEXT",
     "UPDATE Customers SET link_code = upper(substr(md5(random()::text || id::text), 1, 6)) WHERE link_code IS NULL OR link_code = ''",
@@ -1167,8 +1189,8 @@ def risk_data(c, root, f="", show_all=False):
     if me["role"] != "Admin":
         where += " AND username = ANY(%s)"
         wargs = (*wargs, get_subtree(c, me["username"]))
-    c.execute(f"SELECT num, type, COALESCE(SUM(amount),0), COALESCE(SUM(amount*payout_rate),0), COALESCE(SUM(net),0) "
-              f"FROM Transactions WHERE 1=1{where} GROUP BY num, type", wargs)
+    c.execute(f"SELECT num, type, COALESCE(SUM(amount),0), COALESCE(SUM(amount*payout_rate),0), COALESCE(SUM(net),0), "
+              f"(COALESCE(status,'')='{NOBLOCK_STATUS}') AS ex FROM Transactions WHERE 1=1{where} GROUP BY num, type, (COALESCE(status,'')='{NOBLOCK_STATUS}')", wargs)
     rows = c.fetchall()
     half = {n for n, st in get_blocked_map(c, camp["lotto_name"], camp["draw_date"]).items() if st == "จ่ายครึ่ง"}
 
@@ -1177,10 +1199,10 @@ def risk_data(c, root, f="", show_all=False):
     P = {t: {} for t in ("3ตัวตรง", "2ตัวบน", "2ตัวล่าง", "วิ่งบน", "วิ่งล่าง")}
     A = {t: {} for t in P}
     tod_p, tod_a, tod_pt, tod_at = {}, {}, {}, {}
-    for num, t, amt, pay, net in rows:
+    for num, t, amt, pay, net, ex in rows:
         n, t = str(num).strip(), str(t).strip()
         amt, pay, net = float(amt), float(pay), float(net)
-        is_half = n in half
+        is_half = n in half and not ex
         if is_half:
             pay /= 2.0
         total_amt += amt
@@ -1440,6 +1462,63 @@ def render_audit(c, me, action, hidden, title, camp="", buyer="", num="", draw="
                                                        camp=camp, buyer=buyer, num=num, d=d)
 
 
+# ============================================================ ตั้งค่า "ไม่ใช้เลขอั้น" รายบัญชี
+
+def noblock_rows(c, me):
+    """บัญชีที่ตั้งค่าได้ = ลูกค้าของคนในสายงานตัวเอง + ผู้ใช้ใต้สายงาน (ไม่รวมตัวเอง)"""
+    names = get_subtree(c, me["username"])
+    c.execute("SELECT id, username, COALESCE(role,''), COALESCE(parent_user,''), COALESCE(no_block,FALSE) FROM Users WHERE username = ANY(%s) AND id<>%s ORDER BY username", (names, me["id"]))
+    users = [dict(key=f"User:{r[0]}", kind="ผู้ใช้", name=r[1], sub=f"{norm_role(r[2])} · ใต้ {r[3]}", on=bool(r[4])) for r in c.fetchall()]
+    c.execute("SELECT id, name, owner_username, COALESCE(no_block,FALSE) FROM Customers WHERE owner_username = ANY(%s) ORDER BY owner_username, name", (names,))
+    custs = [dict(key=f"Customer:{r[0]}", kind="ลูกค้า", name=r[1], sub=f"ของ {r[2]}", on=bool(r[3])) for r in c.fetchall()]
+    return users + custs
+
+
+def noblock_save(c, me, form):
+    rows = noblock_rows(c, me)
+    allowed = {r["key"]: r["on"] for r in rows}
+    shown = [k for k in _form_list(form, "shown") if k in allowed]
+    want = set(_form_list(form, "nb"))
+    changed = []
+    for k in shown:
+        on = k in want
+        if on != allowed[k]:
+            kind, tid = k.split(":", 1)
+            c.execute(f"UPDATE {_acct_table(kind)} SET no_block=%s WHERE id=%s", (on, int(tid)))
+            nm = next(r["name"] for r in rows if r["key"] == k)
+            log_action(c, me, "noblock_on" if on else "noblock_off", k, f"{'ตั้งเป็นไม่ใช้เลขอั้น' if on else 'ยกเลิกการไม่ใช้เลขอั้น'}: {nm}")
+            changed.append(nm)
+    if not changed:
+        return True, "ไม่มีการเปลี่ยนแปลง"
+    return True, f"บันทึกแล้ว {len(changed)} บัญชี: " + ", ".join(changed[:6]) + (" ..." if len(changed) > 6 else "")
+
+
+_NOBLOCK_HTML = """
+<div class="container my-3" style="max-width:900px">
+  <h3 class="fw-bold text-primary">🔓 ตั้งให้ "ไม่ใช้เลขอั้น" รายบัญชี</h3>
+  <div class="alert alert-info small">บัญชีที่ติ๊กไว้จะ <b>ไม่ถูกบังคับเลขอั้น</b> ทั้งเลขปิดรับและเลขจ่ายครึ่ง เมื่อคีย์โพยให้บัญชีนั้น และตอนคำนวณเงินรางวัลจะจ่ายเต็มเรต
+    · มีผลเฉพาะบิลที่คีย์ <b>หลังตั้งค่า</b> (บิล/โพยร่างเดิมไม่เปลี่ยน) · เห็นและตั้งได้เฉพาะลูกค้าและผู้ใช้ใต้สายงานของคุณ · ทุกการตั้งค่าบันทึกใน "รายงานการกระทำ"
+    <br>ข้อจำกัด: ตารางวิเคราะห์ของเจ้ามือรายย่อยยังคำนวณเลขจ่ายครึ่งตามเลขอั้นของเจ้ามือ ไม่แยกบัญชีที่ยกเว้น</div>
+  <input type="text" id="nb-q" class="form-control form-control-sm mb-2" placeholder="🔍 ค้นหาชื่อ" style="max-width:300px">
+  <form method="POST" action="{{ action }}">
+    {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <div class="table-responsive"><table class="table table-sm table-bordered align-middle bg-white" id="nb-t">
+      <thead class="table-dark"><tr><th style="width:90px">ไม่ใช้เลขอั้น</th><th>ชื่อ</th><th>ประเภท</th><th>สังกัด</th></tr></thead>
+      <tbody>{% for r in rows %}<tr class="{{ 'table-success' if r.on }}"><td class="text-center"><input type="hidden" name="shown" value="{{ r.key }}">
+        <input type="checkbox" name="nb" value="{{ r.key }}" class="form-check-input" {{ 'checked' if r.on }}></td>
+        <td class="fw-bold">{{ r.name }}</td><td>{{ r.kind }}</td><td class="small text-muted">{{ r.sub }}</td></tr>
+      {% else %}<tr><td colspan="4" class="text-muted text-center py-3">ยังไม่มีลูกค้าหรือผู้ใช้ใต้สายงาน</td></tr>{% endfor %}</tbody></table></div>
+    <button class="btn btn-success fw-bold px-4">บันทึกการตั้งค่า</button>
+  </form>
+</div>
+<script>document.getElementById('nb-q').oninput=function(){var q=this.value.toLowerCase();document.querySelectorAll('#nb-t tbody tr').forEach(function(r){r.style.display=r.textContent.toLowerCase().indexOf(q)<0?'none':'';});};</script>
+"""
+
+
+def render_noblock(c, me, action, hidden):
+    return _Jinja(_NOBLOCK_HTML, autoescape=True).render(rows=noblock_rows(c, me), action=action, hidden=hidden)
+
+
 # ============================================================ ยกเลิกบิล
 
 _TX_COPY = "draw_date, timestamp, username, customer_id, customer_name, customer_type, bill_no, num, type, amount, status, discount, net, payout_rate, lotto_name"
@@ -1515,6 +1594,7 @@ def cancel_bill(c, me, bill_no, reason=""):
 ACTION_LABELS = {
     "bill_create": "ออกบิล", "bill_cancel": "ยกเลิกบิล", "bill_cancel_denied": "ขอยกเลิกบิล (ถูกปฏิเสธ)", "dealer_forward": "ตัดส่งเจ้ามือใหญ่",
     "pay_receive": "รับชำระ", "pay_pay": "จ่ายเงิน", "pay_void": "ยกเลิกรายการรับ/จ่าย", "pay_clear": "เคลียร์ยอด",
+    "noblock_on": "ตั้งไม่ใช้เลขอั้น", "noblock_off": "ยกเลิกไม่ใช้เลขอั้น",
 }
 
 
@@ -2438,7 +2518,7 @@ def handle_chat_message(c, owner, channel, ext_id, text):
     rates, _ = get_rates(c, str(cust_id), camp["lotto_name"])
     if not rates:
         return "ยังไม่ได้ตั้งเรตของคุณสำหรับหวยนี้ กรุณาติดต่อผู้ขาย"
-    blocked = get_blocked_map_for(c, owner, camp["lotto_name"], camp["draw_date"])
+    blocked = get_blocked_map_for(c, owner, camp["lotto_name"], camp["draw_date"], "Customer", cust_id)
     rows, rejected, invalid = make_draft_rows(rates, blocked, entries, owner, "Customer", cust_id, camp)
     if rows:
         c.executemany("INSERT INTO TempDraft (username, customer_id, customer_type, num, amt_teng, type, payout_rate, discount, net, "
@@ -2623,6 +2703,8 @@ def _bucket(rows, results, half):
         hs = set(hs or ())
         if r["status"] == "จ่ายครึ่ง":
             hs.add(str(r["num"]).strip())
+        elif r["status"] == NOBLOCK_STATUS:
+            hs.discard(str(r["num"]).strip())
         pay = row_payout(r["num"], r["ttype"], r["amt"], r["rate"], res[0], res[1], hs) if res else 0.0
         d = out.setdefault((r["bt"], r["bid"], r["seller"]), {}).setdefault((r["lotto"], r["draw"]),
             {"lotto": r["lotto"], "draw": r["draw"], "amount": 0.0, "disc": 0.0, "net": 0.0, "payout": 0.0, "has_result": bool(res), "mid": r["mid"]})
@@ -2855,6 +2937,8 @@ def account_bills(c, me, kind, bid, results, half, cap=4000):
         hs = set(find_result(half, draw) or ()) if half else set()
         if status == "จ่ายครึ่ง":
             hs.add(str(num).strip())
+        elif status == NOBLOCK_STATUS:
+            hs.discard(str(num).strip())
         pay = row_payout(num, tt, float(amt), float(rate), res[0], res[1], hs) if res else 0.0
         bills = out.setdefault((lotto, draw), {})
         b = bills.setdefault(bn or "(ไม่มีเลขบิล)", {"bill_no": bn or "(ไม่มีเลขบิล)", "time": ts, "rows": [], "amount": 0.0, "net": 0.0, "payout": 0.0})
@@ -4624,7 +4708,7 @@ def dealer_keyin(c, me, form):
     rates, _src = get_rates(c, str(cust[0]), camp["lotto_name"])
     if not rates:
         return False, "ไม่พบเรตของลูกค้ารายนี้"
-    blocked = get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"])
+    blocked = get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"], "Customer", cust[0])
     rows, rejected, invalid = make_draft_rows(rates, blocked, entries, me["username"], "Customer", cust[0], camp, 1_000_000)
     warn = ""
     if rejected:

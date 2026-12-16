@@ -124,6 +124,7 @@ BASE = """<!DOCTYPE html>
       <a href="/risk-control" class="text-danger">🛡️ ควบคุมความเสี่ยง</a>
       <a href="/credits" class="text-success">💳 เครดิต</a>
       <a href="/accounts" class="text-success">📒 บัญชี/รับชำระ</a>
+      <a href="/noblock" class="text-success">🔓 ไม่ใช้เลขอั้น</a>
       <a href="/dealer" class="text-success">🎯 เจ้ามือรายย่อย</a>
       <a href="/mail-settings" class="text-success">✉️ ตั้งค่าอีเมล</a>
       {% if user.role in ['Admin','Master Agent','Agent'] %}<a href="/integrations" class="text-info">🔗 เชื่อมต่อแชท</a>{% endif %}
@@ -1057,6 +1058,31 @@ async def mail_settings_save(request: Request):
 
 # ============================================================ บัญชี / รับชำระ (/accounts)
 
+@app.get("/noblock", response_class=HTMLResponse)
+def noblock_page(request: Request):
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        content = common.render_noblock(c, me, "/noblock/save", {})
+    return render(request, "admin_page.html", user=me, content=content, draw_date="")
+
+
+@app.post("/noblock/save")
+async def noblock_save_post(request: Request):
+    form = await request.form()
+    with db() as conn:
+        c = conn.cursor()
+        me = get_me(c, request)
+        if not me:
+            return to_login()
+        if not _csrf_ok(request):
+            return redir("/noblock", error="คำขอถูกปฏิเสธ (cross-site)")
+        ok, text = common.noblock_save(c, me, form)
+    return redir("/noblock", msg=text)
+
+
 @app.get("/accounts", response_class=HTMLResponse)
 def accounts_page(request: Request, cp: str = None):
     with db() as conn:
@@ -1299,7 +1325,7 @@ def _draft_ctx(c, request, campaign_id, customer_id):
     if not rates:
         return None, back(error="ไม่พบเรตของผู้ซื้อรายนี้")
     t_type, t_id = common.parse_target(customer_id)
-    blocked = common.get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"])
+    blocked = common.get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"], t_type, t_id)
     return dict(me=me, camp=camp, rates=rates, t_type=t_type, t_id=t_id, blocked=blocked, back=back), None
 
 
@@ -1434,7 +1460,7 @@ def portal_confirm_bill(request: Request, campaign_id: int = Form(...), customer
             return back(error="ไม่มีรายการในโพยร่าง")
 
         # ตรวจเลขอั้นซ้ำอีกครั้ง เผื่อแอดมินเพิ่งเพิ่มเลขอั้นหลังจากคีย์ร่างไว้
-        blocked = common.get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"])
+        blocked = common.get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"], t_type, t_id)
         now_closed = sorted({d[1] for d in drafts if blocked.get(d[1]) == "ปิดรับ"})
         if now_closed:
             return back(error="มีเลขที่เพิ่งถูกปิดรับ กรุณาลบออกก่อนออกบิล: " + ", ".join(now_closed))
@@ -1518,7 +1544,7 @@ def agent_reports(request: Request, start_date: str = None, end_date: str = None
         if not me:
             return to_login()
         sql = ("SELECT username, COALESCE(lotto_name,'ไม่ระบุหวย'), draw_date, timestamp, amount, discount, net, "
-               "num, type, payout_rate FROM Transactions")
+               "num, type, payout_rate, COALESCE(status,'') FROM Transactions")
         if me["role"] == "Admin":
             c.execute(sql)
         else:
@@ -1531,20 +1557,21 @@ def agent_reports(request: Request, start_date: str = None, end_date: str = None
 
     sd, ed = _parse_date(start_date), _parse_date(end_date, end=True)
     groups, by_user = {}, {}
-    for uname, lotto, draw, ts, amt, disc, net, num, ttype, rate in rows:
+    for uname, lotto, draw, ts, amt, disc, net, num, ttype, rate, rstat in rows:
         t = common.parse_timestamp(ts)
         if sd or ed:
             if not t or (sd and t < sd) or (ed and t > ed):
                 continue
-        groups.setdefault((lotto, draw), []).append((uname, float(amt or 0), float(disc or 0), float(net or 0), num, ttype, rate))
+        groups.setdefault((lotto, draw), []).append((uname, float(amt or 0), float(disc or 0), float(net or 0), num, ttype, rate, rstat))
 
     out_groups, tot = [], {"amt": 0.0, "disc": 0.0, "net": 0.0, "payout": 0.0}
     for (lotto, draw), items in sorted(groups.items(), key=lambda kv: (kv[0][1] or "", kv[0][0]), reverse=True):
         res = common.find_result(results, draw)
         half = {str(n).strip() for d, l, n in half_rows if n and common._draw_match(draw, d) and (l is None or l == lotto)}
         g = {"lotto": lotto, "draw": draw, "amt": 0.0, "disc": 0.0, "net": 0.0, "payout": 0.0, "has_result": bool(res)}
-        for uname, amt, disc, net, num, ttype, rate in items:
-            pay = common.row_payout(num, ttype, amt, rate, res[0], res[1], half) if res else 0.0
+        for uname, amt, disc, net, num, ttype, rate, rstat in items:
+            hs = (half - {str(num).strip()}) if rstat == common.NOBLOCK_STATUS else half
+            pay = common.row_payout(num, ttype, amt, rate, res[0], res[1], hs) if res else 0.0
             g["amt"] += amt; g["disc"] += disc; g["net"] += net; g["payout"] += pay
             u = by_user.setdefault(uname, {"name": uname, "amt": 0.0, "disc": 0.0, "net": 0.0, "payout": 0.0})
             u["amt"] += amt; u["disc"] += disc; u["net"] += net; u["payout"] += pay
@@ -2509,9 +2536,9 @@ def results_page(request: Request, draw: str = ""):
         total_sales = float(sr[0] or 0) if sr else 0.0
         total_net = float(sr[1] or 0) if sr else 0.0
         winners, total_payout = [], 0.0
-        c.execute("SELECT customer_name, username, num, type, amount, payout_rate FROM Transactions "
+        c.execute("SELECT customer_name, username, num, type, amount, payout_rate, COALESCE(status,'') FROM Transactions "
                   "WHERE (draw_date = %s OR draw_date ILIKE %s)", (draw_clean, like))
-        for cname, uname, num, ttype, amt, rate in c.fetchall():
+        for cname, uname, num, ttype, amt, rate, rstatus in c.fetchall():
             amt_val, rate_val = float(amt or 0), float(rate or 0)
             n, t = str(num).strip(), str(ttype).strip()
             win = False
@@ -2522,7 +2549,7 @@ def results_page(request: Request, draw: str = ""):
             elif t == "วิ่งบน" and prize_1 and n in list(prize_1): win = True
             elif t == "วิ่งล่าง" and bottom_2 and n in list(bottom_2): win = True
             if win:
-                if n in half_pay:
+                if (n in half_pay or rstatus == "จ่ายครึ่ง") and rstatus != common.NOBLOCK_STATUS:
                     rate_val /= 2.0
                 payout = amt_val * rate_val
                 winners.append((cname, uname, n, t, amt_val, rate_val, payout))
