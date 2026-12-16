@@ -278,8 +278,6 @@ PORTAL = """{% extends "base.html" %}
     <a href="/agent-reports" class="menu-item text-success">📊 รายงานผล & สรุปยอด</a>
     <a href="/live-sales" class="menu-item text-info">📈 ยอดขายสด (เรียลไทม์)</a>
     <a href="/risk-control" class="menu-item text-danger">🛡️ ควบคุมความเสี่ยง</a>
-    <a href="/cancel-bills?campaign_id={{ camp.id }}" class="menu-item text-danger">🗑️ ยกเลิกบิล</a>
-    <a href="/action-log" class="menu-item text-secondary">📋 รายงานการกระทำ</a>
   </div>
 
   <div class="content-center">
@@ -468,6 +466,8 @@ async function impGo(){
     <label class="fw-bold small">3. เลขอั้น 2ตัว บน-ล่างและตัวกลับ(จ่ายครึ่ง):</label>
     <textarea class="form-control form-control-sm mb-3 bg-light" rows="3" readonly>{{ block_2d }}</textarea>
     <h6 class="fw-bold text-primary">🧾 บิลล่าสุดของผู้ซื้อรายนี้</h6>
+    <div class="d-flex gap-1 mb-2"><a class="btn btn-danger btn-sm fw-bold" href="/cancel-bills?campaign_id={{ camp.id }}">🗑️ ยกเลิกบิล</a>
+      <a class="btn btn-outline-secondary btn-sm" href="/action-log">📋 รายงานการกระทำ</a></div>
     <table class="table table-sm table-bordered bg-white text-center" style="font-size:.75rem">
       {% for b in recent_bills %}
       <tr><td><a href="/bill?{{ b.qs }}"><code>{{ b.bill_no }}</code></a></td><td>฿{{ '{:,.0f}'.format(b.net) }}</td></tr>
